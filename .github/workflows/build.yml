@@ -1,0 +1,253 @@
+name: Build xiaozhi firmware (GPIO0/1/2 + Nailong emojis)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout this repo (emoji.zip)
+        uses: actions/checkout@v7
+
+      - name: Checkout upstream v2.6.0 into src/
+        uses: actions/checkout@v7
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: v2.6.0
+          path: src
+          submodules: recursive
+
+      - name: Trust workspace in container
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Extract emoji assets
+        shell: bash
+        run: |
+          python -c "import zipfile; zipfile.ZipFile('emoji.zip').extractall('emoji')"
+          ls -l emoji/ | head -25
+
+      - name: Apply GPIO0/1/2 button patch
+        shell: bash
+        working-directory: src
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          NL = chr(10)
+          board = Path("main/boards/bread-compact-wifi-lcd")
+
+          cfg = board / "config.h"
+          s = cfg.read_text(encoding="utf-8")
+          a = "#define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_NC"
+          b = "#define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_NC"
+          assert s.count(a) == 1 and s.count(b) == 1
+          s = s.replace(a, "#define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_1")
+          s = s.replace(b, "#define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_2")
+          open(cfg, "w", encoding="utf-8", newline="").write(s)
+
+          cc = board / "compact_wifi_board_lcd.cc"
+          t = cc.read_text(encoding="utf-8")
+
+          h = '#include "led/single_led.h"'
+          assert t.count(h) == 1
+          t = t.replace(h, NL.join([
+            h,
+            '#include "assets/lang_config.h"',
+          ]))
+
+          old_members = NL.join([
+            "    Button boot_button_;",
+            "    LcdDisplay* display_;",
+          ])
+          assert t.count(old_members) == 1
+          t = t.replace(old_members, NL.join([
+            "    Button boot_button_;",
+            "    Button volume_up_button_;",
+            "    Button volume_down_button_;",
+            "    LcdDisplay* display_;",
+          ]))
+
+          old_tail = NL.join([
+            "            app.ToggleChatState();",
+            "        });",
+            "    }",
+          ])
+          assert t.count(old_tail) == 1
+          t = t.replace(old_tail, NL.join([
+            "            app.ToggleChatState();",
+            "        });",
+            "",
+            "        volume_up_button_.OnClick([this]() {",
+            "            auto codec = GetAudioCodec();",
+            "            auto volume = codec->output_volume() + 10;",
+            "            if (volume > 100) {",
+            "                volume = 100;",
+            "            }",
+            "            codec->SetOutputVolume(volume);",
+            "            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));",
+            "        });",
+            "",
+            "        volume_up_button_.OnLongPress([this]() {",
+            "            GetAudioCodec()->SetOutputVolume(100);",
+            "            GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME);",
+            "        });",
+            "",
+            "        volume_down_button_.OnClick([this]() {",
+            "            auto codec = GetAudioCodec();",
+            "            auto volume = codec->output_volume() - 10;",
+            "            if (volume < 0) {",
+            "                volume = 0;",
+            "            }",
+            "            codec->SetOutputVolume(volume);",
+            "            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));",
+            "        });",
+            "",
+            "        volume_down_button_.OnLongPress([this]() {",
+            "            GetAudioCodec()->SetOutputVolume(0);",
+            "            GetDisplay()->ShowNotification(Lang::Strings::MUTED);",
+            "        });",
+            "    }",
+          ]))
+
+          old_ctor = NL.join([
+            "    CompactWifiBoardLCD() :",
+            "        boot_button_(BOOT_BUTTON_GPIO) {",
+          ])
+          assert t.count(old_ctor) == 1
+          t = t.replace(old_ctor, NL.join([
+            "    CompactWifiBoardLCD() :",
+            "        boot_button_(BOOT_BUTTON_GPIO),",
+            "        volume_up_button_(VOLUME_UP_BUTTON_GPIO),",
+            "        volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {",
+          ]))
+          open(cc, "w", encoding="utf-8", newline="").write(t)
+          print("GPIO0/1/2 patch applied")
+          PY
+
+      - name: Build merged-binary.bin
+        shell: bash
+        working-directory: src
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py bread-compact-wifi-lcd --name bread-compact-wifi-lcd --language zh-CN
+
+      - name: Replace 21 emoji PNGs with Nailong (full-body)
+        shell: bash
+        run: |
+          python - <<'PY'
+          #!/usr/bin/env python3
+          """CI version: replace 21 emoji PNGs inside build/merged-binary.bin."""
+          import struct
+          import sys
+          from pathlib import Path
+          
+          ASSETS_OFFSET = 0x800000
+          ENTRY = struct.Struct("<32sIIHH")
+          HEADER = struct.Struct("<III")
+          EMOJI_NAMES = [
+              "angry", "confident", "confused", "cool", "crying", "delicious",
+              "embarrassed", "funny", "happy", "kissy", "laughing", "loving",
+              "neutral", "relaxed", "sad", "shocked", "silly", "sleepy",
+              "surprised", "thinking", "winking",
+          ]
+          
+          
+          def checksum(data: bytes) -> int:
+              return sum(data) & 0xFFFF
+          
+          
+          def parse_assets(blob: bytes):
+              count, chk, length = HEADER.unpack_from(blob, 0)
+              if length > len(blob) - 12:
+                  raise ValueError("assets payload truncated")
+              payload = blob[12:12 + length]
+              if checksum(payload) != chk:
+                  raise ValueError("assets checksum mismatch")
+              table_size = count * ENTRY.size
+              files = {}
+              for i in range(count):
+                  name_b, size, start, width, height = ENTRY.unpack_from(payload, i * ENTRY.size)
+                  name = name_b.split(b"\0", 1)[0].decode()
+                  offset = start + table_size
+                  if payload[offset:offset + 2] != b"ZZ":
+                      raise ValueError(f"bad data marker for {name}")
+                  data = payload[offset + 2:offset + 2 + size]
+                  if len(data) != size or name in files:
+                      raise ValueError(f"bad entry {name}")
+                  files[name] = (data, width, height)
+              return files
+          
+          
+          def pack_assets(files: dict) -> bytes:
+              table = bytearray()
+              data_area = bytearray()
+              for name, (data, width, height) in files.items():
+                  name_b = name.encode("utf-8")
+                  if len(name_b) > 32:
+                      raise ValueError(f"name too long: {name}")
+                  table.extend(ENTRY.pack(name_b, len(data), len(data_area), width, height))
+                  data_area.extend(b"ZZ")
+                  data_area.extend(data)
+              payload = bytes(table) + bytes(data_area)
+              return HEADER.pack(len(files), checksum(payload), len(payload)) + payload
+          
+          
+          def main() -> int:
+              fw = Path("src/build/merged-binary.bin")
+              emoji_dir = Path("emoji")
+              image = fw.read_bytes()
+              files = parse_assets(image[ASSETS_OFFSET:])
+              print(f"assets entries: {len(files)}, pngs: {sum(1 for n in files if n.endswith('.png'))}")
+          
+              for name in EMOJI_NAMES:
+                  key = name + ".png"
+                  if key not in files:
+                      raise ValueError(f"missing assets entry: {key}")
+                  src = emoji_dir / key
+                  png = src.read_bytes()
+                  if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                      raise ValueError(f"not a PNG: {src}")
+                  _, width, height = files[key]
+                  files[key] = (png, width, height)
+          
+              patched = pack_assets(files)
+              if len(patched) > 8 * 1024 * 1024:
+                  raise ValueError(f"patched assets {len(patched)}B exceeds 8MB partition")
+              fw.write_bytes(image[:ASSETS_OFFSET] + patched)
+          
+              check = parse_assets(patched)
+              for name in EMOJI_NAMES:
+                  key = name + ".png"
+                  if check[key][0] != (emoji_dir / key).read_bytes():
+                      raise ValueError(f"verification failed for {key}")
+              print(f"OK: {len(EMOJI_NAMES)} emojis replaced, assets -> {len(patched)}B")
+              return 0
+          
+          
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
+      - name: Verify firmware image
+        shell: bash
+        run: |
+          ls -lh src/build/merged-binary.bin src/build/xiaozhi.bin
+          sha256sum src/build/merged-binary.bin
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: xiaozhi-gpio012-nailong
+          # full image: flash at 0x0 (also installs Nailong emojis in assets)
+          # app only:    flash at 0x20000 (emojis unchanged)
+          path: |
+            src/build/merged-binary.bin
+            src/build/xiaozhi.bin
+          if-no-files-found: error
