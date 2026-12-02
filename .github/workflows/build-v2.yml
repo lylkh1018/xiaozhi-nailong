@@ -220,11 +220,11 @@ jobs:
                   key = n + '.png'
                   assert key in files, f'missing {key}'
                   data = (adir / key).read_bytes()
-                  # update w/h to actual PNG dims
-                  import io as _io
-                  from PIL import Image as _Image
-                  im = _Image.open(_io.BytesIO(data))
-                  files[key] = (data, im.width, im.height)
+                  # update w/h from PNG IHDR header (no external dependency)
+                  assert data[12:16] == b'IHDR', f'not png: {key}'
+                  w = int.from_bytes(data[16:20], 'big')
+                  h = int.from_bytes(data[20:24], 'big')
+                  files[key] = (data, w, h)
               print(f'replaced {len(emoji_names)} emojis at 64x64')
           
               # add background images (w/h = 0, raw CBIN carries its own header)
